@@ -2,7 +2,7 @@
 // @name         nas-xunlei-webhook
 // @name:zh-CN   迅雷下载助手 (Webhook 版)
 // @namespace    https://github.com/wwalt1a/nas-xunlei-script
-// @version      1.0.5
+// @version      1.0.6
 // @description  专为群晖 DSM (lwlook/webhook) 与 iOS 快捷指令协同打造的轻量化下载助手。浏览器端零 Token 鉴权，直接将全网磁链与种子附件通过 Webhook 直推到远程群晖迅雷套件，彻底杜绝 Token 冲突与失效问题。
 // @author       Community
 // @license      MIT
@@ -533,7 +533,7 @@
         }
 
         // 3. 表格行内查找
-        const row = targetElement.closest('tr, li, .torrent-item, .item');
+        const row = targetElement.closest('tr, li, .torrent-item, .item, .m-bangumi-item');
         if (row) {
             const extTitle = row.querySelector('a.torrent-title-link');
             if (extTitle && extTitle.innerText.trim()) return extTitle.innerText.trim();
@@ -774,7 +774,7 @@
     // -------------------------------------------------------------------------
     function findItemContainer(el) {
         return el.closest(
-            'tr, li, .item, .torrent-item, .magnet-row, .row, .torrent_row, .gl-item, .list-item, [data-rank], .magnet-links-item, .box, article'
+            'tr, li, .item, .torrent-item, .magnet-row, .row, .torrent_row, .gl-item, .list-item, [data-rank], .magnet-links-item, .box, article, .m-bangumi-item'
         ) || el.parentElement || document.body;
     }
 
@@ -826,10 +826,15 @@
         if (torrentId) button.dataset.extId = torrentId;
 
         // 识别场景模式 (icon / group / normal)
+        const isIconOnlyAnchor = targetElement.tagName === 'A' &&
+            !targetElement.textContent.trim() &&
+            Boolean(targetElement.querySelector('img, svg'));
+
         const isIconMode = Boolean(
-            targetElement.closest('.item-icons, #torrents .item-icons, td.coll-1, td.text-center') ||
+            targetElement.closest('.item-icons, #torrents .item-icons, td.coll-1, td.text-center, .m-bangumi-item .right') ||
             targetElement.tagName === 'IMG' ||
             targetElement.tagName === 'SVG' ||
+            isIconOnlyAnchor ||
             (targetElement.parentElement && targetElement.parentElement.classList && targetElement.parentElement.classList.contains('item-icons')) ||
             (targetElement.offsetWidth > 0 && targetElement.offsetWidth <= 32 && !targetElement.textContent.trim()) ||
             (targetElement.classList && (targetElement.classList.contains('dwn-btn') || targetElement.classList.contains('search-magnet-btn')))
@@ -955,6 +960,36 @@
                 button.disabled = false;
             }
         });
+
+        const mikanMobileItem = targetElement.closest('.m-bangumi-item');
+        if (mikanMobileItem) {
+            const leftBox = mikanMobileItem.querySelector('.left');
+            if (leftBox) {
+                leftBox.style.flex = '1';
+                leftBox.style.minWidth = '0';
+                leftBox.style.width = 'auto';
+            }
+            const rightBox = targetElement.closest('.right');
+            if (rightBox) {
+                rightBox.style.display = 'flex';
+                rightBox.style.alignItems = 'center';
+                rightBox.style.gap = '6px';
+                rightBox.style.paddingRight = '1.2rem';
+                rightBox.style.flexShrink = '0';
+            }
+            const iconImg = targetElement.querySelector('img.icon');
+            if (iconImg) {
+                iconImg.style.marginRight = '0';
+            }
+            button.style.margin = '0';
+            button.style.width = '26px';
+            button.style.minWidth = '26px';
+            button.style.maxWidth = '26px';
+            button.style.height = '24px';
+            button.style.minHeight = '24px';
+            button.style.maxHeight = '24px';
+            button.style.fontSize = '13px';
+        }
 
         targetElement.insertAdjacentElement('afterend', button);
         targetElement.dataset.xunleiProcessed = 'true';
