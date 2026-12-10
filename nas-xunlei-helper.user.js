@@ -101,6 +101,7 @@
         }
     });
     GM_registerMenuCommand('⚙️ 迅雷 NAS 设置与教程', showConfigModal);
+    GM_registerMenuCommand('📥 手动推送磁链 / 上传种子 (Alt+X)', showManualPushModal);
     GM_registerMenuCommand('🔄 强制刷新群晖下载状态', () => {
         showToast('正在同步', '正在向群晖请求最新的任务完成状态...', 'info');
         syncNasTasks();
@@ -1218,6 +1219,245 @@
         };
     }
 
+    function normalizeManualLink(raw) {
+        const line = (raw || '').trim();
+        if (!line) return '';
+        if (/^(magnet:\?|ed2k:\/\/|https?:\/\/|thunder:\/\/|ftp:\/\/)/i.test(line)) {
+            return line;
+        }
+        // 支持裸 InfoHash（40位十六进制 或 32位 Base32）自动补全为 magnet
+        if (/^[a-fA-F0-9]{40}$/.test(line) || /^[A-Z2-7]{32}$/i.test(line)) {
+            return `magnet:?xt=urn:btih:${line.toLowerCase()}`;
+        }
+        return '';
+    }
+
+    function extractTitleFromLink(url, fallbackIndex) {
+        if (!url) return `手动任务_${fallbackIndex || 1}`;
+        try {
+            if (/^magnet:/i.test(url)) {
+                const dnMatch = url.match(/[?&]dn=([^&]+)/i);
+                if (dnMatch && dnMatch[1]) {
+                    return decodeURIComponent(dnMatch[1].replace(/\+/g, ' '));
+                }
+                const hash = extractInfoHash(url);
+                if (hash) return `磁力任务_${hash.slice(0, 8)}`;
+            } else if (/^ed2k:\/\/\|file\|/i.test(url)) {
+                const parts = url.split('|');
+                if (parts[2]) return decodeURIComponent(parts[2]);
+            } else {
+                const u = new URL(url);
+                const seg = decodeURIComponent(u.pathname.split('/').filter(Boolean).pop() || '');
+                if (seg) return seg;
+            }
+        } catch (e) {}
+        return `手动任务_${fallbackIndex || 1}`;
+    }
+
+    function showManualPushModal() {
+        const oldModal = document.getElementById('xl-manual-push-modal');
+        if (oldModal) {
+            oldModal.remove();
+            return;
+        }
+
+        const parsedTorrents = []; // { fileName, title, magnet, infoHash }
+
+        const modal = document.createElement('div');
+        modal.id = 'xl-manual-push-modal';
+        modal.innerHTML = `
+            <div style="position:fixed;inset:0;background:rgba(15,23,42,0.6);backdrop-filter:blur(4px);z-index:99999998;display:flex;align-items:center;justify-content:center;padding:20px;">
+                <div style="background:#ffffff;border-radius:14px;width:520px;max-width:100%;padding:24px 26px;box-shadow:0 20px 40px rgba(0,0,0,0.25);font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#1e293b;">
+                    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:14px;">
+                        <h3 style="margin:0;font-size:17px;font-weight:700;display:flex;align-items:center;gap:8px;">
+                            <span>📥</span> 手动推送磁链 / 上传种子
+                        </h3>
+                        <button id="xl-manual-close-x" type="button" style="background:none;border:none;font-size:20px;line-height:1;color:#94a3b8;cursor:pointer;padding:2px 6px;">×</button>
+                    </div>
+
+                    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+                        <label style="font-size:13px;font-weight:600;color:#334155;">链接 / 磁力 / InfoHash（每行一条）：</label>
+                        <button id="xl-manual-paste-btn" type="button" style="padding:4px 10px;border:1px solid #bae6fd;background:#f0f9ff;color:#0284c7;border-radius:6px;cursor:pointer;font-size:12px;font-weight:600;">📋 读取剪贴板</button>
+                    </div>
+                    <textarea id="xl-manual-links" rows="4" placeholder="粘贴 magnet:?xt=urn:btih:...、ed2k://、http(s):// 或 40位 Hash（支持多行批量）" style="width:100%;box-sizing:border-box;padding:10px;border:1px solid #cbd5e1;border-radius:8px;font-size:12px;font-family:monospace;outline:none;resize:vertical;"></textarea>
+
+                    <div style="margin-top:10px;">
+                        <label style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;color:#475569;">自定义任务名称（可选，单条链接时生效）：</label>
+                        <input id="xl-manual-title" type="text" placeholder="留空自动从链接或种子文件名提取" style="width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid #cbd5e1;border-radius:8px;font-size:12px;outline:none;" />
+                    </div>
+
+                    <div style="margin-top:12px;">
+                        <label style="display:block;font-size:12px;font-weight:600;margin-bottom:6px;color:#475569;">或上传本地 .torrent 种子文件：</label>
+                        <div id="xl-torrent-dropzone" style="border:2px dashed #cbd5e1;border-radius:10px;padding:14px;text-align:center;cursor:pointer;background:#f8fafc;transition:all 0.2s;">
+                            <div style="font-size:13px;color:#334155;font-weight:500;">点击选择或将 <code style="color:#0284c7;">.torrent</code> 文件拖拽到此处</div>
+                            <div style="font-size:11px;color:#94a3b8;margin-top:4px;">纯本地解析 InfoHash，无需上传第三方服务器（支持多选）</div>
+                            <input id="xl-torrent-file-input" type="file" accept=".torrent" multiple style="display:none;" />
+                        </div>
+                        <div id="xl-torrent-file-list" style="margin-top:8px;display:flex;flex-wrap:wrap;gap:6px;"></div>
+                    </div>
+
+                    <div id="xl-manual-status" style="margin-top:10px;font-size:12px;color:#64748b;min-height:18px;"></div>
+
+                    <div style="margin-top:14px;display:flex;justify-content:flex-end;gap:10px;">
+                        <button id="xl-manual-cancel" type="button" style="padding:8px 16px;border:1px solid #cbd5e1;background:#fff;color:#475569;border-radius:6px;cursor:pointer;font-size:13px;">取消</button>
+                        <button id="xl-manual-submit" type="button" style="padding:8px 20px;border:none;background:#0284c7;color:#fff;border-radius:6px;cursor:pointer;font-size:13px;font-weight:600;box-shadow:0 2px 8px rgba(2,132,199,0.3);">🚀 推送到迅雷 NAS</button>
+                    </div>
+                </div>
+            </div>
+        `;
+        document.body.appendChild(modal);
+
+        const linksInput = modal.querySelector('#xl-manual-links');
+        const titleInput = modal.querySelector('#xl-manual-title');
+        const dropzone = modal.querySelector('#xl-torrent-dropzone');
+        const fileInput = modal.querySelector('#xl-torrent-file-input');
+        const fileListEl = modal.querySelector('#xl-torrent-file-list');
+        const statusEl = modal.querySelector('#xl-manual-status');
+        const submitBtn = modal.querySelector('#xl-manual-submit');
+
+        const closeModal = () => modal.remove();
+        modal.querySelector('#xl-manual-close-x').onclick = closeModal;
+        modal.querySelector('#xl-manual-cancel').onclick = closeModal;
+
+        function renderTorrentBadges() {
+            fileListEl.innerHTML = parsedTorrents.map((item, idx) => `
+                <span style="display:inline-flex;align-items:center;gap:5px;background:#e0f2fe;border:1px solid #bae6fd;color:#0369a1;border-radius:12px;padding:3px 9px;font-size:11px;">
+                    <span>🧲 ${item.fileName}</span>
+                    <span data-idx="${idx}" class="xl-remove-torrent" style="cursor:pointer;font-weight:bold;color:#0284c7;" title="移除">×</span>
+                </span>
+            `).join('');
+            fileListEl.querySelectorAll('.xl-remove-torrent').forEach(btn => {
+                btn.onclick = () => {
+                    parsedTorrents.splice(Number(btn.dataset.idx), 1);
+                    renderTorrentBadges();
+                };
+            });
+        }
+
+        async function handleTorrentFiles(files) {
+            if (!files || files.length === 0) return;
+            let added = 0;
+            for (const file of Array.from(files)) {
+                if (!/\.torrent$/i.test(file.name)) {
+                    statusEl.style.color = '#dc2626';
+                    statusEl.textContent = `已跳过非种子文件: ${file.name}`;
+                    continue;
+                }
+                try {
+                    const buf = await file.arrayBuffer();
+                    const infoHash = extractInfoHashFromTorrentBytes(new Uint8Array(buf));
+                    if (!infoHash) throw new Error('未解析出有效 InfoHash');
+                    const cleanTitle = sanitizeTitle(file.name.replace(/\.torrent$/i, ''));
+                    const magnet = `magnet:?xt=urn:btih:${infoHash}&dn=${encodeURIComponent(cleanTitle)}`;
+                    if (!parsedTorrents.some(t => t.infoHash === infoHash)) {
+                        parsedTorrents.push({ fileName: file.name, title: cleanTitle, magnet, infoHash });
+                        added++;
+                    }
+                } catch (err) {
+                    statusEl.style.color = '#dc2626';
+                    statusEl.textContent = `解析 ${file.name} 失败: ${err.message}`;
+                }
+            }
+            if (added > 0) {
+                statusEl.style.color = '#059669';
+                statusEl.textContent = `已就绪 ${parsedTorrents.length} 个种子文件`;
+            }
+            renderTorrentBadges();
+        }
+
+        modal.querySelector('#xl-manual-paste-btn').onclick = async () => {
+            try {
+                const text = await navigator.clipboard.readText();
+                if (!text || !text.trim()) {
+                    statusEl.style.color = '#d97706';
+                    statusEl.textContent = '剪贴板为空';
+                    return;
+                }
+                const existing = linksInput.value.trim();
+                linksInput.value = existing ? `${existing}\n${text.trim()}` : text.trim();
+                statusEl.style.color = '#059669';
+                statusEl.textContent = '已从剪贴板导入内容';
+            } catch (err) {
+                statusEl.style.color = '#dc2626';
+                statusEl.textContent = '读取剪贴板失败（请允许权限或直接 Ctrl+V 粘贴）';
+            }
+        };
+
+        dropzone.onclick = () => fileInput.click();
+        fileInput.onchange = () => {
+            handleTorrentFiles(fileInput.files);
+            fileInput.value = '';
+        };
+        dropzone.ondragover = (e) => {
+            e.preventDefault();
+            dropzone.style.borderColor = '#0284c7';
+            dropzone.style.background = '#f0f9ff';
+        };
+        dropzone.ondragleave = () => {
+            dropzone.style.borderColor = '#cbd5e1';
+            dropzone.style.background = '#f8fafc';
+        };
+        dropzone.ondrop = (e) => {
+            e.preventDefault();
+            dropzone.style.borderColor = '#cbd5e1';
+            dropzone.style.background = '#f8fafc';
+            handleTorrentFiles(e.dataTransfer?.files);
+        };
+
+        submitBtn.onclick = async () => {
+            const rawLines = linksInput.value.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+            const tasks = [];
+            const customTitle = titleInput.value.trim();
+
+            rawLines.forEach((line, i) => {
+                const normalized = normalizeManualLink(line);
+                if (normalized) {
+                    const t = (rawLines.length === 1 && parsedTorrents.length === 0 && customTitle)
+                        ? customTitle
+                        : extractTitleFromLink(normalized, i + 1);
+                    tasks.push({ url: normalized, title: t });
+                }
+            });
+
+            parsedTorrents.forEach(item => {
+                tasks.push({ url: item.magnet, title: item.title });
+            });
+
+            if (tasks.length === 0) {
+                statusEl.style.color = '#dc2626';
+                statusEl.textContent = '请输入有效链接（magnet / ed2k / http / 40位Hash）或上传 .torrent 文件';
+                return;
+            }
+
+            submitBtn.disabled = true;
+            submitBtn.textContent = `正在推送 (0/${tasks.length})...`;
+            let ok = 0;
+            let lastErr = '';
+
+            for (let i = 0; i < tasks.length; i++) {
+                submitBtn.textContent = `正在推送 (${i + 1}/${tasks.length})...`;
+                try {
+                    await pushDownloadTask(tasks[i].url, tasks[i].title);
+                    ok++;
+                } catch (err) {
+                    lastErr = err.message || '推送失败';
+                }
+            }
+
+            submitBtn.disabled = false;
+            submitBtn.textContent = '🚀 推送到迅雷 NAS';
+
+            if (ok === tasks.length) {
+                showToast('推送成功', `已成功将 ${ok} 个任务提交至迅雷 NAS`, 'success');
+                closeModal();
+            } else {
+                statusEl.style.color = '#dc2626';
+                statusEl.textContent = `成功 ${ok}/${tasks.length} 条；异常: ${lastErr}`;
+                if (ok > 0) showToast('部分成功', `成功推送 ${ok} 个任务，${tasks.length - ok} 个失败`, 'warning');
+            }
+        };
+    }
+
     // -------------------------------------------------------------------------
     // 磁力链接识别、全网智能挂载与交互
     // -------------------------------------------------------------------------
@@ -1876,6 +2116,16 @@
             }, 100);
         } catch (err) {}
     }, true);
+
+    // 快捷键 Alt+X 打开手动推送 / 种子上传弹窗
+    document.addEventListener('keydown', (e) => {
+        if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key.toLowerCase() === 'x') {
+            const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : '';
+            if (tag === 'input' || tag === 'textarea' || (e.target && e.target.isContentEditable)) return;
+            e.preventDefault();
+            showManualPushModal();
+        }
+    });
 
     // 初始化检测与定时扫描
     setInterval(detectMagnetLinks, 1500);
